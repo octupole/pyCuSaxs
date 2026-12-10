@@ -24,6 +24,7 @@ set(SAXS_HEADERS
     opsfact.h
     saxsDeviceKernels.cuh
     partialsEngine.h
+    shellAverage.h
 )
 
 # Create the SAXS library

@@ -5,123 +5,119 @@
 #include "Splines.h"
 #include "Ftypedefs.h"
 #include "opsfact.h"
+#include "saxsDeviceKernels.cuh"
+#include "shellAverage.h"
+#include <stdexcept>
+#include <string>
+
+/**
+ * @brief Weight of a stored point of an R2C half spectrum in a full-sphere |q| average.
+ *
+ * cuFFT R2C stores k = 0 .. nz/2 only. For a real density I(-q) = I(q) (Friedel), so every
+ * stored point with 0 < k < nz/2 stands for itself and its mirror -q, which has the same |q|:
+ * weight 2. The planes k = 0 and (for even nz) k = nz/2 are complete in the stored half and
+ * are their own mirror: weight 1. The old code added I(i,j,k) + I(-i,-j,k) with count 2 for
+ * every point, which counts each point of the k = 0 and Nyquist planes twice (M1 of the
+ * 2026-12-09 review).
+ */
+__host__ __device__ inline double halfSpectrumWeight(int k, int nz)
+{
+    return (k == 0 || 2 * k == nz) ? 1.0 : 2.0;
+}
+
+namespace
+{
+    __device__ inline void shellAccumulate(const cuFloatComplex *d_array, double *d_histogram, double *d_nhist,
+                                           const float *oc, int nx, int ny, int nz, float bin_size, float qcut,
+                                           int num_bins, double fact)
+    {
+        int i = blockIdx.x * blockDim.x + threadIdx.x;
+        int j = blockIdx.y * blockDim.y + threadIdx.y;
+        int k = blockIdx.z * blockDim.z + threadIdx.z;
+        int npz = nz / 2 + 1;
+        if (i >= nx || j >= ny || k >= npz)
+            return;
+        if (bin_size <= 0.0f)
+            return;
+        int nfx = (nx % 2 == 0) ? nx / 2 : nx / 2 + 1;
+        int nfy = (ny % 2 == 0) ? ny / 2 : ny / 2 + 1;
+        int nfz = (nz % 2 == 0) ? nz / 2 : nz / 2 + 1;
+        int ia = (i < nfx) ? i : i - nx;
+        int ja = (j < nfy) ? j : j - ny;
+        int ka = (k < nfz) ? k : k - nz;
+        float mw1 = 2.0 * M_PI * (oc[XX * DIM + XX] * ia + oc[XX * DIM + YY] * ja + oc[XX * DIM + ZZ] * ka);
+        float mw2 = 2.0 * M_PI * (oc[YY * DIM + XX] * ia + oc[YY * DIM + YY] * ja + oc[YY * DIM + ZZ] * ka);
+        float mw3 = 2.0 * M_PI * (oc[ZZ * DIM + XX] * ia + oc[ZZ * DIM + YY] * ja + oc[ZZ * DIM + ZZ] * ka);
+        float mw = sqrtf(mw1 * mw1 + mw2 * mw2 + mw3 * mw3);
+        if (mw > qcut)
+            return;
+        int h0 = static_cast<int>(mw / bin_size);
+        if (h0 < 0 || h0 >= num_bins)
+            return;
+        // The mirror point -q has the same |q| (also in a triclinic cell) and, for a real
+        // density, the same intensity, so it is accounted for by the weight alone.
+        size_t idx = k + (size_t)j * npz + (size_t)i * npz * ny;
+        double w = halfSpectrumWeight(k, nz);
+        // NOTE: the two atomicAdds are not atomic together; harmless for a histogram.
+        atomicAdd(&d_histogram[h0], w * (double)d_array[idx].x * fact);
+        atomicAdd(&d_nhist[h0], w);
+    }
+}
 
 __global__ void calculate_histogram(cuFloatComplex *d_array, double *d_histogram, double *d_nhist, float *oc, int nx, int ny, int nz,
                                     float bin_size, float qcut, int num_bins, float fact)
 {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    int j = blockIdx.y * blockDim.y + threadIdx.y;
-    int k = blockIdx.z * blockDim.z + threadIdx.z;
-    int npz = nz / 2 + 1;
-    if (i < nx && j < ny && k < npz)
-    { // Only consider the upper half in z-direction
-        int nfx = (nx % 2 == 0) ? nx / 2 : nx / 2 + 1;
-        int nfy = (ny % 2 == 0) ? ny / 2 : ny / 2 + 1;
-        int nfz = (nz % 2 == 0) ? nz / 2 : nz / 2 + 1;
-
-        int ia = (i < nfx) ? i : i - nx;
-        int ja = (j < nfy) ? j : j - ny;
-        int ka = (k < nfz) ? k : k - nz;
-        int ib = i == 0 ? 0 : nx - i;
-        int jb = j == 0 ? 0 : ny - j;
-        float mw1, mw2, mw3, mw;
-        mw1 = oc[XX * DIM + XX] * ia + oc[XX * DIM + YY] * ja + oc[XX * DIM + ZZ] * ka;
-        mw1 = 2.0 * M_PI * mw1;
-        mw2 = oc[YY * DIM + XX] * ia + oc[YY * DIM + YY] * ja + oc[YY * DIM + ZZ] * ka;
-        mw2 = 2.0 * M_PI * mw2;
-        mw3 = oc[ZZ * DIM + XX] * ia + oc[ZZ * DIM + YY] * ja + oc[ZZ * DIM + ZZ] * ka;
-        mw3 = 2.0 * M_PI * mw3;
-        mw = sqrtf(mw1 * mw1 + mw2 * mw2 + mw3 * mw3);
-        if (mw > qcut)
-            return;
-        // Check for division by zero
-        if (bin_size <= 0.0f)
-            return;
-        int h0 = static_cast<int>(mw / bin_size);
-        // Check bounds: h0 must be non-negative and within num_bins
-        if (h0 >= 0 && h0 < num_bins)
-        {
-            double v0;
-            int idx = k + j * npz + i * npz * ny;
-            int idbx = k + jb * npz + ib * npz * ny;
-            if (i == 0 && j == 0 && k == 0)
-            {
-                v0 = d_array[idx].x * fact;
-                double nv0{1.0};
-                // NOTE: These two atomicAdd operations are not atomic together
-                // In practice, the race condition impact is minimal for histograms
-                // For stricter consistency, consider using warp-level aggregation
-                atomicAdd(&d_histogram[h0], v0);
-                atomicAdd(&d_nhist[h0], nv0);
-            }
-            else
-            {
-                double nv0{2.0};
-                v0 = (d_array[idx].x + d_array[idbx].x) * fact;
-                atomicAdd(&d_histogram[h0], v0);
-                atomicAdd(&d_nhist[h0], nv0);
-            }
-        }
-    }
+    shellAccumulate(d_array, d_histogram, d_nhist, oc, nx, ny, nz, bin_size, qcut, num_bins, (double)fact);
 }
 __global__ void calculate_histogram(cuFloatComplex *d_array, double *d_histogram, double *d_nhist, float *oc, int nx, int ny, int nz,
                                     float bin_size, float qcut, int num_bins)
 {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    int j = blockIdx.y * blockDim.y + threadIdx.y;
-    int k = blockIdx.z * blockDim.z + threadIdx.z;
+    shellAccumulate(d_array, d_histogram, d_nhist, oc, nx, ny, nz, bin_size, qcut, num_bins, 1.0);
+}
+
+/**
+ * Test hook (see tests/test_shell_average.py): R2C FFT of a real density on an
+ * nx*ny*nz grid, |F|^2, then the production calculate_histogram kernel.
+ * Returns (sum of I per |q| bin, number of q points per bin).
+ */
+std::pair<std::vector<double>, std::vector<double>>
+shellAverageOfDensity(const std::vector<float> &density, int nx, int ny, int nz,
+                      const std::vector<float> &oc9, float bin_size, float qcut)
+{
+    if ((size_t)nx * ny * nz != density.size())
+        throw std::invalid_argument("shellAverageOfDensity: density size != nx*ny*nz");
+    if (oc9.size() != DIM * DIM)
+        throw std::invalid_argument("shellAverageOfDensity: oc must have 9 entries");
+    if (bin_size <= 0.0f || qcut <= 0.0f)
+        throw std::invalid_argument("shellAverageOfDensity: bin_size and qcut must be > 0");
+    int num_bins = static_cast<int>(qcut / bin_size) + 1;
     int npz = nz / 2 + 1;
-    if (i < nx && j < ny && k < npz)
-    { // Only consider the upper half in z-direction
-        int nfx = (nx % 2 == 0) ? nx / 2 : nx / 2 + 1;
-        int nfy = (ny % 2 == 0) ? ny / 2 : ny / 2 + 1;
-        int nfz = (nz % 2 == 0) ? nz / 2 : nz / 2 + 1;
-
-        int ia = (i < nfx) ? i : i - nx;
-        int ja = (j < nfy) ? j : j - ny;
-        int ka = (k < nfz) ? k : k - nz;
-        int ib = i == 0 ? 0 : nx - i;
-        int jb = j == 0 ? 0 : ny - j;
-        float mw1, mw2, mw3, mw;
-        mw1 = oc[XX * DIM + XX] * ia + oc[XX * DIM + YY] * ja + oc[XX * DIM + ZZ] * ka;
-        mw1 = 2.0 * M_PI * mw1;
-        mw2 = oc[YY * DIM + XX] * ia + oc[YY * DIM + YY] * ja + oc[YY * DIM + ZZ] * ka;
-        mw2 = 2.0 * M_PI * mw2;
-        mw3 = oc[ZZ * DIM + XX] * ia + oc[ZZ * DIM + YY] * ja + oc[ZZ * DIM + ZZ] * ka;
-        mw3 = 2.0 * M_PI * mw3;
-        mw = sqrtf(mw1 * mw1 + mw2 * mw2 + mw3 * mw3);
-
-        if (mw > qcut)
-            return;
-        // Check for division by zero
-        if (bin_size <= 0.0f)
-            return;
-        int h0 = static_cast<int>(mw / bin_size);
-        // Check bounds: h0 must be non-negative and within num_bins
-        if (h0 >= 0 && h0 < num_bins)
-        {
-            double v0;
-            int idx = k + j * npz + i * npz * ny;
-            int idbx = k + jb * npz + ib * npz * ny;
-            if (i == 0 && j == 0 && k == 0)
-            {
-                v0 = d_array[idx].x;
-                double nv0{1.0};
-                // NOTE: These two atomicAdd operations are not atomic together
-                // In practice, the race condition impact is minimal for histograms
-                // For stricter consistency, consider using warp-level aggregation
-                atomicAdd(&d_histogram[h0], v0);
-                atomicAdd(&d_nhist[h0], nv0);
-            }
-            else
-            {
-                double nv0{2.0};
-                v0 = d_array[idx].x + d_array[idbx].x;
-                atomicAdd(&d_histogram[h0], v0);
-                atomicAdd(&d_nhist[h0], nv0);
-            }
-        }
-    }
+    thrust::device_vector<float> d_rho(density.begin(), density.end());
+    thrust::device_vector<cuFloatComplex> d_F((size_t)nx * ny * npz);
+    thrust::device_vector<float> d_oc(oc9.begin(), oc9.end());
+    thrust::device_vector<double> d_h(num_bins, 0.0), d_n(num_bins, 0.0);
+    cufftHandle plan;
+    if (cufftPlan3d(&plan, nx, ny, nz, CUFFT_R2C) != CUFFT_SUCCESS)
+        throw std::runtime_error("shellAverageOfDensity: cufftPlan3d failed");
+    cufftExecR2C(plan, thrust::raw_pointer_cast(d_rho.data()), thrust::raw_pointer_cast(d_F.data()));
+    cufftDestroy(plan);
+    std::vector<float> ones_x(nx, 1.0f), ones_y(ny, 1.0f), ones_z(nz, 1.0f);
+    thrust::device_vector<float> d_mx(ones_x.begin(), ones_x.end()), d_my(ones_y.begin(), ones_y.end()),
+        d_mz(ones_z.begin(), ones_z.end());
+    dim3 block(8, 8, 8);
+    dim3 grid((nx + 7) / 8, (ny + 7) / 8, (npz + 7) / 8);
+    modulusKernel<<<grid, block>>>(thrust::raw_pointer_cast(d_F.data()), thrust::raw_pointer_cast(d_mx.data()),
+                                   thrust::raw_pointer_cast(d_my.data()), thrust::raw_pointer_cast(d_mz.data()), nx, ny, nz);
+    calculate_histogram<<<grid, block>>>(thrust::raw_pointer_cast(d_F.data()), thrust::raw_pointer_cast(d_h.data()),
+                                         thrust::raw_pointer_cast(d_n.data()), thrust::raw_pointer_cast(d_oc.data()),
+                                         nx, ny, nz, bin_size, qcut, num_bins);
+    cudaError_t err = cudaDeviceSynchronize();
+    if (err != cudaSuccess)
+        throw std::runtime_error(std::string("shellAverageOfDensity: ") + cudaGetErrorString(err));
+    std::vector<double> h(num_bins), n(num_bins);
+    thrust::copy(d_h.begin(), d_h.end(), h.begin());
+    thrust::copy(d_n.begin(), d_n.end(), n.begin());
+    return {h, n};
 }
 
 /**
