@@ -2,6 +2,8 @@
 
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
+#include <pybind11/numpy.h>
+#include "partialsEngine.h"
 
 namespace py = pybind11;
 
@@ -193,4 +195,61 @@ PYBIND11_MODULE(pycusaxs_cuda, m)
         py::arg("sodium") = 0,
         py::arg("chlorine") = 0,
         py::arg("simulation") = std::string{});
+
+    // ---- Partial structure factors S_ab(q), one frame at a time ----
+    py::class_<PartialsEngine>(m, "PartialsEngine",
+        "Per-frame partial SAXS structure factors on the pyCuSaxs grid.\n"
+        "S_ab(q) = <Re[rho_a rho_b^*]> over |q| shells, pairs a<=b in row-major upper-triangle order;\n"
+        "I(q) = sum_a F_a^2 S_aa + 2 sum_{a<b} F_a F_b S_ab.")
+        .def(py::init<int, int, int, float, int, int, int, int, float, float, int>(),
+             py::arg("nx"), py::arg("ny"), py::arg("nz"), py::arg("sigma") = 2.5f,
+             py::arg("nnx") = 0, py::arg("nny") = 0, py::arg("nnz") = 0, py::arg("order") = 4,
+             py::arg("bin_size") = 0.01f, py::arg("qcut") = 1.0f, py::arg("ngroups") = 1)
+        .def_property_readonly("num_bins", &PartialsEngine::numBins)
+        .def_property_readonly("num_pairs", &PartialsEngine::numPairs)
+        .def_property_readonly("super_grid", &PartialsEngine::superGrid)
+        .def("compute",
+             [](PartialsEngine &self, py::array_t<float, py::array::c_style | py::array::forcecast> pos,
+                py::array_t<int, py::array::c_style | py::array::forcecast> grp,
+                py::array_t<float, py::array::c_style | py::array::forcecast> box,
+                py::object ff)
+             {
+                 if (pos.ndim() != 2 || pos.shape(1) != 3)
+                     throw std::invalid_argument("positions must be (N,3)");
+                 if (grp.ndim() != 1 || grp.shape(0) != pos.shape(0))
+                     throw std::invalid_argument("groups must be (N,)");
+                 if (box.ndim() != 2 || box.shape(0) != 3 || box.shape(1) != 3)
+                     throw std::invalid_argument("box must be (3,3)");
+                 std::vector<float> c(pos.data(), pos.data() + pos.size());
+                 std::vector<int> g(grp.data(), grp.data() + grp.size());
+                 std::vector<std::vector<float>> b(3, std::vector<float>(3));
+                 for (int i = 0; i < 3; i++)
+                     for (int j = 0; j < 3; j++)
+                         b[i][j] = box.at(i, j);
+                 std::vector<float> f;
+                 if (!ff.is_none())
+                 {
+                     auto fa = py::array_t<float, py::array::c_style | py::array::forcecast>::ensure(ff);
+                     f.assign(fa.data(), fa.data() + fa.size());
+                 }
+                 std::vector<double> part, cnt, qs, it;
+                 {
+                     py::gil_scoped_release rel;
+                     self.computeFrame(c, g, b, f, part, cnt, qs, it);
+                 }
+                 int nb = self.numBins(), np = self.numPairs();
+                 py::array_t<double> P({np, nb});
+                 std::copy(part.begin(), part.end(), P.mutable_data());
+                 py::dict out;
+                 out["partials"] = P;
+                 out["counts"] = py::array_t<double>(cnt.size(), cnt.data());
+                 out["qsum"] = py::array_t<double>(qs.size(), qs.data());
+                 if (!it.empty())
+                     out["itot"] = py::array_t<double>(it.size(), it.data());
+                 return out;
+             },
+             py::arg("positions"), py::arg("groups"), py::arg("box"), py::arg("ff") = py::none(),
+             "positions (N,3) Angstrom; groups (N,) int in [0,ngroups); box (3,3) Angstrom rows;\n"
+             "ff optional (ngroups,9) Cromer-Mann [a1..a4,b1..b4,c] -> also returns 'itot'.\n"
+             "Returns dict: partials (npairs,nbins) bin sums, counts, qsum (divide by counts for means).");
 }

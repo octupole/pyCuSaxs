@@ -15,6 +15,7 @@ set(SAXS_SOURCES
     Splines.cu
     opsfact.cu
     saxsDeviceKernels.cu
+    partialsEngine.cu
 )
 
 set(SAXS_HEADERS
@@ -22,6 +23,7 @@ set(SAXS_HEADERS
     Splines.h
     opsfact.h
     saxsDeviceKernels.cuh
+    partialsEngine.h
 )
 
 # Create the SAXS library
