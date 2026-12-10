@@ -21,7 +21,10 @@ namespace
 
     /// One thread per half-grid point: histogram Re[rho_a rho_b^*] * bspline-modulus
     /// for all pairs a<=b, plus counts, sum|q| and (optionally) |tot|^2.
-    /// The (i,j,k) + (-i,-j,k) folding and weights follow calculate_histogram().
+    /// R2C half spectrum: each stored point counts for itself and its Friedel mirror -q
+    /// (same |q|, same Re[rho_a rho_b^*] for real densities, symmetric B-spline moduli),
+    /// so weight 2, except on the planes k = 0 and k = nz/2 (even nz), which are complete
+    /// in the stored half: weight 1. Same weights as calculate_histogram().
     __global__ void pairHistKernel(const cuFloatComplex *rho, const cuFloatComplex *tot,
                                    const float *modX, const float *modY, const float *modZ,
                                    const float *oc, int nx, int ny, int nz, int ngroups,
@@ -40,8 +43,6 @@ namespace
         int ia = (i < nfx) ? i : i - nx;
         int ja = (j < nfy) ? j : j - ny;
         int ka = (k < nfz) ? k : k - nz;
-        int ib = i == 0 ? 0 : nx - i;
-        int jb = j == 0 ? 0 : ny - j;
         float m1 = 2.0f * (float)M_PI * (oc[XX * DIM + XX] * ia + oc[XX * DIM + YY] * ja + oc[XX * DIM + ZZ] * ka);
         float m2 = 2.0f * (float)M_PI * (oc[YY * DIM + XX] * ia + oc[YY * DIM + YY] * ja + oc[YY * DIM + ZZ] * ka);
         float m3 = 2.0f * (float)M_PI * (oc[ZZ * DIM + XX] * ia + oc[ZZ * DIM + YY] * ja + oc[ZZ * DIM + ZZ] * ka);
@@ -51,35 +52,27 @@ namespace
         int h0 = static_cast<int>(mw / bin_size);
         if (h0 < 0 || h0 >= num_bins)
             return;
-        bool origin = (i == 0 && j == 0 && k == 0);
         size_t half = (size_t)nx * ny * npz;
         size_t idx = k + (size_t)j * npz + (size_t)i * npz * ny;
-        size_t idb = k + (size_t)jb * npz + (size_t)ib * npz * ny;
-        double b0 = (double)modX[i] * modY[j] * modZ[k];
-        double b1 = (double)modX[ib] * modY[jb] * modZ[k];
-        double w = origin ? 1.0 : 2.0;
+        double w = (k == 0 || 2 * k == nz) ? 1.0 : 2.0;
+        double wb = w * (double)modX[i] * modY[j] * modZ[k];
         atomicAdd(&cnt[h0], w);
         atomicAdd(&qsum[h0], w * mw);
         int p = 0;
         for (int a = 0; a < ngroups; a++)
         {
-            cuFloatComplex ra0 = rho[a * half + idx], ra1 = rho[a * half + idb];
+            cuFloatComplex ra = rho[a * half + idx];
             for (int b = a; b < ngroups; b++, p++)
             {
-                cuFloatComplex rb0 = rho[b * half + idx], rb1 = rho[b * half + idb];
-                double v = b0 * ((double)ra0.x * rb0.x + (double)ra0.y * rb0.y);
-                if (!origin)
-                    v += b1 * ((double)ra1.x * rb1.x + (double)ra1.y * rb1.y);
+                cuFloatComplex rb = rho[b * half + idx];
+                double v = wb * ((double)ra.x * rb.x + (double)ra.y * rb.y);
                 atomicAdd(&part[(size_t)p * num_bins + h0], v);
             }
         }
         if (tot != nullptr)
         {
-            cuFloatComplex t0 = tot[idx], t1 = tot[idb];
-            double v = b0 * ((double)t0.x * t0.x + (double)t0.y * t0.y);
-            if (!origin)
-                v += b1 * ((double)t1.x * t1.x + (double)t1.y * t1.y);
-            atomicAdd(&itot[h0], v);
+            cuFloatComplex t = tot[idx];
+            atomicAdd(&itot[h0], wb * ((double)t.x * t.x + (double)t.y * t.y));
         }
     }
 }
