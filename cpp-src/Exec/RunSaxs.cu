@@ -5,6 +5,7 @@
 #include "Options.h"
 #include "saxsKernel.h"
 #include "Cell.h"
+#include "Scattering.h"
 
 /// Creates a vector of integers with a specified start, end, and step.
 ///
@@ -113,6 +114,10 @@ void RunSaxs::Run(py::object Topol, int beg, int end, int dt)
             std::vector<int> value = item.second.cast<std::vector<int>>();
             index_map[key] = value;
         }
+        // Fail before any GPU work if an atom type has no form factor (an unknown key
+        // used to give an empty coefficient vector that the GPU read out of bounds).
+        for (const auto &kv : index_map)
+            Scattering::getScattering(kv.first);
 
         // Initialize SAXS kernel
         auto start = std::chrono::high_resolution_clock::now();
