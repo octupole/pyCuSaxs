@@ -22,6 +22,7 @@ set(SAXS_HEADERS
     Splines.h
     opsfact.h
     saxsDeviceKernels.cuh
+    shellAverage.h
 )
 
 # Create the SAXS library

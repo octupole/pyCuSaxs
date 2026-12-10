@@ -2,6 +2,8 @@
 
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
+#include "shellAverage.h"
+#include "Scattering.h"
 
 namespace py = pybind11;
 
@@ -193,4 +195,40 @@ PYBIND11_MODULE(pycusaxs_cuda, m)
         py::arg("sodium") = 0,
         py::arg("chlorine") = 0,
         py::arg("simulation") = std::string{});
+
+    // ---- Test hooks (used by tests/; not part of the user API) ----
+    m.def(
+        "_shell_average_of_density",
+        [](const std::vector<float> &density, int nx, int ny, int nz, const std::vector<float> &oc9,
+           float bin_size, float qcut)
+        {
+            try
+            {
+                return shellAverageOfDensity(density, nx, ny, nz, oc9, bin_size, qcut);
+            }
+            catch (const std::invalid_argument &e)
+            {
+                throw py::value_error(e.what());
+            }
+        },
+        py::arg("density"), py::arg("nx"), py::arg("ny"), py::arg("nz"), py::arg("oc"),
+        py::arg("bin_size"), py::arg("qcut"),
+        "GPU: R2C FFT of a real density (flattened C order), |F|^2, production |q|-shell histogram.\n"
+        "oc: 9 floats, row-major 3x3 matrix mapping integer frequencies to q/(2 pi).\n"
+        "Returns (bin sums, bin counts).");
+    m.def(
+        "_form_factor_coefficients",
+        [](const std::string &key)
+        {
+            try
+            {
+                return Scattering::getScattering(key);
+            }
+            catch (const std::invalid_argument &e)
+            {
+                throw py::value_error(e.what());
+            }
+        },
+        py::arg("element"),
+        "Cromer-Mann [a1..a4, b1..b4, c] for an element; ValueError for an unknown key.");
 }
