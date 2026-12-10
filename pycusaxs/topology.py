@@ -31,6 +31,52 @@ import warnings
 NM_TO_ANGSTROM = 10.0  # Convert nanometers to Angstroms
 
 
+
+# Martini water bead names. "W" is also the symbol of tungsten (Z = 74), so a Martini
+# water bead that reaches the element table would silently get tungsten's form factor.
+_MARTINI_WATER_NAMES = {"W", "WF", "PW", "SW", "TW"}
+_TUNGSTEN_MASS = 183.84
+
+
+def check_atomistic_elements(atoms) -> None:
+    """Refuse topologies whose particles are not chemical elements.
+
+    The form-factor table used by the GPU code is keyed by element symbol, so this
+    path is for atomistic topologies only (coarse-grained input goes through --cg
+    backmapping). Raises ValueError for
+
+    * particles without an element (coarse-grained beads or virtual sites in a TPR,
+      where MDAnalysis gives an empty element), and
+    * element "W" on a particle that looks like a Martini water bead (named W/WF/PW...,
+      or with a mass far from tungsten's 183.84).
+    """
+    if not hasattr(atoms, "elements"):
+        raise ValueError(
+            "The topology has no element information; pyCuSaxs needs chemical elements "
+            "to pick form factors. Use a TPR (or a topology with elements), or --cg for "
+            "coarse-grained trajectories.")
+    elements = [str(e).strip() for e in atoms.elements]
+    missing = [i for i, e in enumerate(elements) if not e]
+    if missing:
+        names = sorted({f"{atoms[i].resname}:{atoms[i].name}" for i in missing[:1000]})
+        raise ValueError(
+            f"{len(missing)} particles have no chemical element (e.g. {', '.join(names[:8])}). "
+            "These are coarse-grained beads or virtual sites; pyCuSaxs computes SAXS from "
+            "atomistic topologies only. Use --cg for Martini trajectories.")
+    has_mass = hasattr(atoms, "masses")
+    for i, e in enumerate(elements):
+        if e != "W":
+            continue
+        a = atoms[i]
+        looks_like_water = (a.name.upper() in _MARTINI_WATER_NAMES
+                            or a.resname.upper() in _MARTINI_WATER_NAMES
+                            or (has_mass and abs(float(a.mass) - _TUNGSTEN_MASS) > 20.0))
+        if looks_like_water:
+            raise ValueError(
+                f"Particle {a.index} ({a.resname}:{a.name}, mass {getattr(a, 'mass', float('nan')):.2f}) "
+                "has element 'W' but looks like a Martini water bead, not tungsten. "
+                "Refusing to use tungsten's form factor; use --cg for Martini trajectories.")
+
 class Topology:
     """
     Analyzes molecular topology and trajectory from GROMACS files.
@@ -277,8 +323,10 @@ class Topology:
         Returns:
             Dictionary mapping element symbols to lists of atom indices
         """
+        atoms = self.universe.atoms
+        check_atomistic_elements(atoms)
         atom_index = {}
-        for atom in self.universe.atoms:
+        for atom in atoms:
             atom_type = atom.element
             if atom_type not in atom_index:
                 atom_index[atom_type] = []
